@@ -1,5 +1,5 @@
 import { lowerBound, stepAt, type Hit, type Judgement, type Playthrough, type RollState } from '../sim/autoplay';
-import type { CharaState, EndSequence, ImageKey, ImageSource, LoadedSkin } from '../skin/types';
+import type { CharaState, EndSequence, ImageKey, ImageSource, LoadedSkin, SkinLayout } from '../skin/types';
 import { endAnimationTime, type EndResult } from '../endResult';
 import type { Note, NoteType } from '../tja/types';
 import { DanOverlay, type DanPlateOptions } from './dan';
@@ -38,6 +38,12 @@ export interface RenderOptions {
   subtitle: string;
   /** Dan-i dojo plate (style, tint, name or a custom image). */
   danPlate?: DanPlateOptions;
+  /**
+   * Two-player screen (see DuetRenderer): 0 = 1P (draws the stage, title and
+   * loading screen), 1 = 2P (only its own lane, drum, gauge… one lane lower).
+   */
+  player?: 0 | 1;
+  duet?: boolean;
 }
 
 export interface NameplateInfo {
@@ -189,6 +195,12 @@ export class TaikoRenderer implements FrameRenderer {
   private readonly beatPoints: { time: number; bpm: number; beats: number }[];
   /** Dan-i dojo exam panel / curtain (dan courses only). */
   private readonly dan: DanOverlay | null;
+  /** Layout for this player (2P: lane-area items moved one lane down). */
+  private readonly L: SkinLayout;
+  /** 2P: lane offset from 1P, and the mirror line for items drawn above the 1P lane. */
+  private readonly p2: { dy: number; mirror: number } | null = null;
+  /** 1P of a two-player screen: the 2P renderer drawn over the play screen. */
+  private partner: TaikoRenderer | null = null;
 
   constructor(
     private readonly skin: LoadedSkin,
@@ -196,6 +208,12 @@ export class TaikoRenderer implements FrameRenderer {
     private readonly opts: RenderOptions,
   ) {
     [this.width, this.height] = skin.manifest.resolution;
+    const base = skin.manifest.layout;
+    if (opts.duet && opts.player === 1) {
+      const g = duetGeometry(skin, this.height);
+      this.p2 = g;
+      this.L = layoutFor2P(base, g.dy, g.mirror);
+    } else this.L = base;
     this.seLabels = computeSeLabels(play.course.notes);
     this.donHits = play.hits.filter((h) => h.color === 'don');
     this.kaHits = play.hits.filter((h) => h.color === 'ka');
@@ -226,7 +244,17 @@ export class TaikoRenderer implements FrameRenderer {
       : null;
   }
 
+  /** Two-player screen: the 2P renderer this 1P renderer draws over its play screen. */
+  setPartner(p: TaikoRenderer | null): void {
+    this.partner = p;
+  }
+
   // ---------------------------------------------------------------- helpers
+
+  /** 2P: top edge of an item of height h that sits above the 1P lane, mirrored below the 2P lane (upright). */
+  private my(y: number, h: number): number {
+    return this.p2 ? this.p2.mirror - y - h : y;
+  }
 
   private img(key: ImageKey): ImageSource | undefined {
     return this.skin.images[key];
@@ -290,7 +318,7 @@ export class TaikoRenderer implements FrameRenderer {
 
   /** Horizontal distance (px) of an object at `time` from the judge position. */
   private dx(time: number, bpm: number, scroll: number, now: number): number {
-    return ((time - now) * bpm * scroll * this.skin.manifest.layout.pxPer4Beats) / 240000;
+    return ((time - now) * bpm * scroll * this.L.pxPer4Beats) / 240000;
   }
 
   private lastHitBefore(hits: { time: number }[], t: number): number {
@@ -358,7 +386,7 @@ export class TaikoRenderer implements FrameRenderer {
       }
     } else if (intro && t < intro.end + INTRO_TRANSITION_MS) {
       const p = (t - intro.end) / INTRO_TRANSITION_MS;
-      if (this.skin.manifest.layout.loadingTransition === 'curtain') this.drawCurtain(ctx, t - intro.end);
+      if (this.L.loadingTransition === 'curtain') this.drawCurtain(ctx, t - intro.end);
       else {
         ctx.globalAlpha = 1 - p;
         this.drawLoading(ctx, t);
@@ -368,18 +396,18 @@ export class TaikoRenderer implements FrameRenderer {
     ctx.restore();
   }
 
-  private drawPlay(ctx: Ctx2D, t: number): void {
-    this.drawBackground(ctx, t);
+  private drawPlay(ctx: Ctx2D, t: number, playerOnly = false): void {
+    if (!playerOnly) this.drawBackground(ctx, t);
     this.drawLane(ctx, t);
     // Lane frame (black borders) goes under bar lines, effects and notes, so hit effects overlap it.
-    this.draw(ctx, 'taikoFrame', this.skin.manifest.layout.taikoFrame[0], this.skin.manifest.layout.taikoFrame[1]);
+    this.draw(ctx, 'taikoFrame', this.L.taikoFrame[0], this.L.taikoFrame[1]);
     this.drawJudgeCircle(ctx);
     this.drawBars(ctx, t); // bar lines go over the judge circle
     this.drawGogoFire(ctx, t);
     if (this.dan) {
       // OpenTaiko actDan.Draw: DanC background, exams and the section curtain, under the notes.
       this.dan.drawPanel(ctx, t, this.skin.fontFamily);
-      this.dan.drawCurtain(ctx, t, this.skin.manifest.layout.lane, this.width, this.skin.fontFamily);
+      this.dan.drawCurtain(ctx, t, this.L.lane, this.width, this.skin.fontFamily);
     }
     this.drawHitEffect(ctx, t);
     this.drawNotes(ctx, t);
@@ -397,7 +425,15 @@ export class TaikoRenderer implements FrameRenderer {
     this.drawRollAndBalloon(ctx, t);
     this.drawJudgeText(ctx, t);
     this.drawFlyingNotes(ctx, t);
-    this.drawEndAnimation(ctx, t);
+    if (this.p2) {
+      // Result animations are placed for the 1P lane.
+      ctx.save();
+      ctx.translate(0, this.p2.dy);
+      this.drawEndAnimation(ctx, t);
+      ctx.restore();
+    } else this.drawEndAnimation(ctx, t);
+    if (playerOnly) return;
+    this.partner?.drawPlay(ctx, t, true);
     if (this.opts.showTitle) this.drawTitle(ctx, t);
     this.drawGenre(ctx, t);
   }
@@ -415,7 +451,7 @@ export class TaikoRenderer implements FrameRenderer {
     if (this.play.dan) return;
     const im = this.img('scoreRank');
     if (!im) return;
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const h = im.height / 7;
     const sc = this.play.score;
     const max = sc[sc.length - 1].value;
@@ -441,7 +477,8 @@ export class TaikoRenderer implements FrameRenderer {
       ctx.globalAlpha = base * Math.max(0, alpha);
       const w = im.width * scale;
       const hh = h * scale;
-      ctx.drawImage(im, 0, h * i, im.width, h, L.scoreRank[0] - w / 2, L.scoreRank[1] + dy - hh / 2, w, hh);
+      const cy = this.p2 ? this.p2.mirror - L.scoreRank[1] : L.scoreRank[1];
+      ctx.drawImage(im, 0, h * i, im.width, h, L.scoreRank[0] - w / 2, cy + dy - hh / 2, w, hh);
     });
     ctx.globalAlpha = base;
   }
@@ -455,7 +492,7 @@ export class TaikoRenderer implements FrameRenderer {
     const plate = this.img('comboBalloon');
     const nums = this.img('comboBalloonNumber');
     if (!plate || !nums) return;
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const js = this.play.judgements;
     // Most recent milestone at or before t.
     let start = -1;
@@ -478,7 +515,13 @@ export class TaikoRenderer implements FrameRenderer {
     const base = ctx.globalAlpha;
     const pw = plate.width / 3;
     ctx.globalAlpha = base * plateA;
+    if (this.p2) {
+      ctx.save();
+      ctx.translate(0, this.p2.mirror);
+      ctx.scale(1, -1);
+    }
     ctx.drawImage(plate, frame * pw, 0, pw, plate.height, L.comboBalloon[0], L.comboBalloon[1], pw, plate.height);
+    if (this.p2) ctx.restore();
     if (numA > 0) {
       ctx.globalAlpha = base * numA;
       if (L.comboBalloonStyle === 'centered') {
@@ -493,11 +536,11 @@ export class TaikoRenderer implements FrameRenderer {
       const digits = String(combo).split('').map(Number).reverse(); // least significant first
       digits.forEach((d, j) => {
         const n = digits.length;
-        ctx.drawImage(nums, dw * d, 0, dw, dh, nx - ix * (j - n), ny - iy * (j - n), dw, dh);
+        ctx.drawImage(nums, dw * d, 0, dw, dh, nx - ix * (j - n), this.my(ny - iy * (j - n), dh), dw, dh);
       });
       const [tx, ty] = ex ? L.comboBalloonTextEx : L.comboBalloonText;
       const [rx, ry, rw, rh] = L.comboBalloonTextRect;
-      ctx.drawImage(nums, rx, ry, rw, rh, tx + 6 - frame * 3, ty, rw, rh);
+      ctx.drawImage(nums, rx, ry, rw, rh, tx + 6 - frame * 3, this.my(ty, rh), rw, rh);
     }
     ctx.globalAlpha = base;
   }
@@ -508,7 +551,7 @@ export class TaikoRenderer implements FrameRenderer {
    * tighter spacing and are squeezed horizontally (label included).
    */
   private drawCenteredComboBalloon(ctx: Ctx2D, nums: ImageSource, combo: number): void {
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const u = this.height / 720;
     const [px, py] = L.comboBalloon;
     const [dw, dh] = L.comboBalloonNumberSize;
@@ -523,11 +566,11 @@ export class TaikoRenderer implements FrameRenderer {
     let x = px + L.comboBalloonGroupCenterX * u - width / 2;
     const top = py + L.comboBalloonDigitTop * u;
     for (const ch of s) {
-      ctx.drawImage(nums, dw * Number(ch), 0, dw, dh, x, top, gw, dh);
+      ctx.drawImage(nums, dw * Number(ch), 0, dw, dh, x, this.my(top, dh), gw, dh);
       x += step;
     }
     x += gw - step + labelGap;
-    ctx.drawImage(nums, rx, ry, rw, rh, x, py + L.comboBalloonLabelTop * u, rw * sx, rh);
+    ctx.drawImage(nums, rx, ry, rw, rh, x, this.my(py + L.comboBalloonLabelTop * u, rh), rw * sx, rh);
   }
 
   private genreCache: { key: string; canvas: OffscreenCanvas } | null = null;
@@ -540,7 +583,7 @@ export class TaikoRenderer implements FrameRenderer {
       return;
     }
     if (!g || !g.text) return;
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const u = this.height / 720;
     const tpl = this.img('genreTemplate');
     const [x, y] = L.genre;
@@ -588,7 +631,7 @@ export class TaikoRenderer implements FrameRenderer {
    * just left of each).
    */
   private drawDanSongPlate(ctx: Ctx2D, t: number): void {
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const u = this.height / 720;
     const [x, y] = L.genre;
     const im = this.img('genreDanSongs');
@@ -759,7 +802,7 @@ export class TaikoRenderer implements FrameRenderer {
    * Timings are compressed proportionally for screens shorter than the arcade's.
    */
   private drawLoading(ctx: Ctx2D, t: number): void {
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const intro = this.opts.intro!;
     const D = intro.end - intro.start;
     const k = Math.min(1, D / LOADING_REF_MS);
@@ -1100,7 +1143,7 @@ export class TaikoRenderer implements FrameRenderer {
     const frame = st.frames[m[Math.max(0, Math.min(m.length - 1, Math.floor(progress * m.length)))]];
     if (!frame) return;
     const x = balloon ? ch.balloonX : ch.x;
-    const y = balloon ? ch.balloonY : ch.y;
+    const y = this.my(balloon ? ch.balloonY : ch.y, frame.height * ch.scale);
     ctx.drawImage(frame, x, y, frame.width * ch.scale, frame.height * ch.scale);
   }
 
@@ -1138,7 +1181,7 @@ export class TaikoRenderer implements FrameRenderer {
       }
       ctx.globalAlpha = 1;
     }
-    if (this.dan) return; // the DanC background covers the stage
+    if (this.dan || this.opts.duet) return; // the DanC background / the 2P lane covers the stage
     if (this.opts.showDancer !== false) this.drawDancers(ctx, t);
     const footer = this.img('footer');
     if (footer) ctx.drawImage(footer, 0, this.height - footer.height);
@@ -1146,6 +1189,23 @@ export class TaikoRenderer implements FrameRenderer {
   }
 
   private drawBackground(ctx: Ctx2D, t: number): void {
+    this.drawStage(ctx, t);
+    const p = this.partner;
+    if (p) {
+      // Two players: the bottom of the screen shows 2P's own upper band (its
+      // clear state), like OpenTaiko's 2P background.
+      const upH = this.L.bgUpHeight;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, this.height - upH, this.width, upH);
+      ctx.clip();
+      ctx.translate(0, this.height - upH);
+      p.drawStage(ctx, t);
+      ctx.restore();
+    }
+  }
+
+  private drawStage(ctx: Ctx2D, t: number): void {
     if (this.dan && this.skin.manifest.danBackground) {
       this.drawBackgroundLayers(ctx, t, this.skin.manifest.danBackground);
       return;
@@ -1154,7 +1214,7 @@ export class TaikoRenderer implements FrameRenderer {
       this.drawBackgroundLayers(ctx, t);
       return;
     }
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const W = this.width;
     ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, W, this.height);
@@ -1179,6 +1239,7 @@ export class TaikoRenderer implements FrameRenderer {
 
     // Dan: no lower band, dancers, footer or mob — the DanC background covers it.
     if (this.dan) return;
+    const duet = !!this.opts.duet;
 
     // Lower band.
     const y = L.bgDownY;
@@ -1196,6 +1257,8 @@ export class TaikoRenderer implements FrameRenderer {
       }
       ctx.globalAlpha = 1;
     }
+
+    if (duet) return; // two players: the 2P lane takes the lower half
 
     if (this.opts.showDancer !== false) this.drawDancers(ctx, t);
 
@@ -1236,7 +1299,7 @@ export class TaikoRenderer implements FrameRenderer {
     const im = mob.images[Math.min(idx, mob.images.length - 1)];
     if (!im || this.fullGaugeTime === undefined || t < this.fullGaugeTime) return;
     if (stepAt(this.play.gauge, t) < 100) return;
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const u = this.height / 720;
     const s = L.mobScale ?? 1;
     const h = im.height * s;
@@ -1289,7 +1352,7 @@ export class TaikoRenderer implements FrameRenderer {
   }
 
   private drawLane(ctx: Ctx2D, t: number): void {
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const [lx, ly] = L.lane;
     const course = this.play.course;
     if (course.hasBranches) {
@@ -1328,7 +1391,7 @@ export class TaikoRenderer implements FrameRenderer {
   }
 
   private drawBars(ctx: Ctx2D, t: number): void {
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const [sx] = L.scrollField;
     const [lx, ly] = L.lane;
     const laneH = this.img('laneBackground')?.height ?? L.noteSize[1];
@@ -1345,14 +1408,14 @@ export class TaikoRenderer implements FrameRenderer {
   }
 
   private drawJudgeCircle(ctx: Ctx2D): void {
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const [w, h] = L.noteSize;
     this.drawRect(ctx, 'notes', 0, 0, w, h, L.scrollField[0], L.scrollField[1]);
   }
 
   private drawGogoFire(ctx: Ctx2D, t: number): void {
     if (!this.isGogo(t)) return;
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const im = this.img('gogoFire');
     if (!im) return;
     const fw = im.width / L.gogoFireFrames;
@@ -1363,7 +1426,7 @@ export class TaikoRenderer implements FrameRenderer {
   }
 
   private drawExplosions(ctx: Ctx2D, t: number): void {
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const im = this.img('hitExplosion');
     if (!im) return;
     const frames = L.hitExplosionFrames;
@@ -1389,7 +1452,7 @@ export class TaikoRenderer implements FrameRenderer {
    * with a third face from 300 combo, after a short lag once 50/300 is reached.
    */
   private faceRow(t: number): number {
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const notes = this.img('notes');
     if (!L.notesAnime || !notes) return 0;
     const rows = Math.floor(notes.height / L.noteSize[1]);
@@ -1418,12 +1481,12 @@ export class TaikoRenderer implements FrameRenderer {
     const frame = Math.floor((t - j.time) / fx.frameMs);
     const im = frames[frame];
     if (!im) return;
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     ctx.drawImage(im, L.hitExplosion[0], L.hitExplosion[1]);
   }
 
   private drawNotes(ctx: Ctx2D, t: number): void {
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const [sx, sy] = L.scrollField;
     const [nw, nh] = L.noteSize;
     const notes = this.play.course.notes;
@@ -1497,12 +1560,12 @@ export class TaikoRenderer implements FrameRenderer {
   private drawSe(ctx: Ctx2D, se: ImageSource | undefined, i: number, x: number, sy: number, seW: number, rowH: number) {
     const row = this.seLabels[i];
     if (!se || row < 0) return;
-    const [ox, oy] = this.skin.manifest.layout.seNotesOffset;
+    const [ox, oy] = this.L.seNotesOffset;
     ctx.drawImage(se, 0, row * rowH, seW, rowH, x + ox, sy + oy, seW, rowH);
   }
 
   private drawTaikoPanel(ctx: Ctx2D, t: number): void {
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     this.draw(
       ctx,
       this.dan && this.img('taikoDanBackground') ? 'taikoDanBackground' : 'taikoBackground',
@@ -1510,7 +1573,7 @@ export class TaikoRenderer implements FrameRenderer {
       L.taikoBackground[1],
     );
     // Under the drum. In dan mode a plate below the taiko panel would sit on the exam panel.
-    if (!this.dan || this.skin.manifest.layout.nameplate[1] < this.skin.manifest.layout.bgDownY) this.drawNameplate(ctx);
+    if (!this.dan || this.L.nameplate[1] < this.L.bgDownY) this.drawNameplate(ctx);
 
     // Drum + per-side flashes.
     const [tx, ty] = L.taiko;
@@ -1594,7 +1657,7 @@ export class TaikoRenderer implements FrameRenderer {
   private drawGogoSplash(ctx: Ctx2D, t: number): void {
     const im = this.img('gogoSplash');
     if (!im) return;
-    const G = this.skin.manifest.layout.gogoSplash;
+    const G = this.L.gogoSplash;
     const [fw, fh, n0] = G.frame;
     const n = Math.min(n0, Math.floor(im.width / fw)); // skins sometimes declare more frames than they have
     const start = this.play.course.gogo.map((g) => g.start).filter((s) => s <= t).pop();
@@ -1631,16 +1694,22 @@ export class TaikoRenderer implements FrameRenderer {
     const info = this.opts.nameplate;
     const im = this.img('nameplate');
     if (!info || !im) return;
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const rowH = im.height / 12;
     const s = L.nameplateScale;
     const k = (rowH / 54) * s; // sheet is authored with 54px rows at 720p
     const w = im.width;
-    const [x, y] = L.nameplate;
+    const [x, y0] = L.nameplate;
+    let y = y0;
+    if (this.opts.duet && !this.p2) {
+      // Two players: a plate under the 1P lane would sit on the 2P lane; put it above.
+      const g = duetGeometry(this.skin, this.height);
+      if (y >= g.bandBottom - 1) y = this.skin.manifest.layout.lane[1] - (y - g.bandBottom) - rowH * s;
+    }
     const row = (r: number) => ctx.drawImage(im, 0, r * rowH, w, rowH, x, y, w * s, rowH * s);
     row(3); // plate
     if (L.nameplateOutline) row(4); // outline
-    row(0); // "1P" badge
+    row(this.p2 ? 2 : 0); // "1P" / "2P" badge
     this.drawNameText(ctx, info.name, x + 125 * k, y + 27 * k, 22 * k, 150 * k, 4 * k);
   }
 
@@ -1665,7 +1734,7 @@ export class TaikoRenderer implements FrameRenderer {
   private drawScoreDigits(ctx: Ctx2D, key: ImageKey, value: number, x0: number, bottom: number, scaleY = 1) {
     const im = this.img(key) ?? this.img('score');
     if (!im) return;
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const s = String(value);
     const [dw, dh] = L.scoreSize;
     const slots = Math.max(7, s.length);
@@ -1682,7 +1751,7 @@ export class TaikoRenderer implements FrameRenderer {
    * vanishes (~420ms). Up to maxScoreAdds are shown.
    */
   private drawScoreAdds(ctx: Ctx2D, t: number): void {
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const sc = this.play.score;
     const DUR = 420;
     const [from, to] = this.newest(sc, t, DUR, this.opts.maxScoreAdds ?? 5);
@@ -1720,7 +1789,7 @@ export class TaikoRenderer implements FrameRenderer {
   }
 
   private drawGauge(ctx: Ctx2D, t: number): void {
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const [gx, gy] = L.gauge;
     const [rx, ry, rw, rh] = L.gaugeRect;
     const value = stepAt(this.play.gauge, t);
@@ -1731,6 +1800,12 @@ export class TaikoRenderer implements FrameRenderer {
     const clearW = clearCell * cellW;
 
     const danGauge = !!this.dan && !!this.img('gaugeDan');
+    // 2P: the bar hangs under the 2P lane, mirrored (text and soul stay upright).
+    if (this.p2) {
+      ctx.save();
+      ctx.translate(0, this.p2.mirror);
+      ctx.scale(1, -1);
+    }
     if (danGauge) {
       // Dan gauge (OpenTaiko Gauge_Dan): no fixed clear zone; the soul gauge exam
       // value marks where the "clear" colour starts.
@@ -1775,11 +1850,12 @@ export class TaikoRenderer implements FrameRenderer {
       ctx.drawImage(f1, 0, half, f1.width, f1.height - half, gx, gy + half, f1.width, f1.height - half);
       ctx.globalAlpha = 1;
     }
+    if (this.p2) ctx.restore();
 
     const cleared = value >= this.play.clearThreshold;
     if (!danGauge) {
       const [cx, cy, cw, ch] = cleared ? L.gaugeClearTextClearRect : L.gaugeClearTextRect;
-      this.drawRect(ctx, 'gaugeFill', cx, cy, cw, ch, L.gaugeClearText[0], L.gaugeClearText[1]);
+      this.drawRect(ctx, 'gaugeFill', cx, cy, cw, ch, L.gaugeClearText[0], this.my(L.gaugeClearText[1], ch));
     }
 
     // Soul fire when full.
@@ -1788,18 +1864,18 @@ export class TaikoRenderer implements FrameRenderer {
       if (fire) {
         const fw = fire.width / L.soulFireFrames;
         const frame = Math.floor(t / 40) % L.soulFireFrames;
-        ctx.drawImage(fire, frame * fw, 0, fw, fire.height, L.soulFire[0], L.soulFire[1], fw, fire.height);
+        ctx.drawImage(fire, frame * fw, 0, fw, fire.height, L.soulFire[0], this.my(L.soulFire[1], fire.height), fw, fire.height);
       }
     }
     const soul = this.img('soul');
     if (soul) {
       const h = soul.height / 2;
-      ctx.drawImage(soul, 0, cleared ? 0 : h, soul.width, h, L.soul[0], L.soul[1], soul.width, h);
+      ctx.drawImage(soul, 0, cleared ? 0 : h, soul.width, h, L.soul[0], this.my(L.soul[1], h), soul.width, h);
     }
   }
 
   private drawRollAndBalloon(ctx: Ctx2D, t: number): void {
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     for (const r of this.play.rolls) {
       if (!r.hitTimes.length) continue;
       const first = r.hitTimes[0];
@@ -1850,7 +1926,7 @@ export class TaikoRenderer implements FrameRenderer {
    * numX − interval·(j − n/2), which centres every digit group on
    * numX + (interval + glyph width) / 2 whatever the digit count.
    */
-  private counterCenter(numX: number, scale = 1, interval = this.skin.manifest.layout.balloonNumberInterval[0]): number {
+  private counterCenter(numX: number, scale = 1, interval = this.L.balloonNumberInterval[0]): number {
     const im = this.img('rollNumber');
     const w = im ? (im.width / 10) * scale : 0;
     return numX + (interval + w) / 2;
@@ -1864,10 +1940,10 @@ export class TaikoRenderer implements FrameRenderer {
   }
 
   private drawJudgeText(ctx: Ctx2D, t: number): void {
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const im = this.img('judge');
     if (!im) return;
-    const rowH = im.height / Math.max(1, this.skin.manifest.layout.judgeRows);
+    const rowH = im.height / Math.max(1, this.L.judgeRows);
     const js = this.play.judgements;
     const [from, to] = this.newest(js, t, JUDGE_MS, this.opts.maxJudgeTexts ?? 3);
     for (let i = from; i < to; i++) {
@@ -1882,7 +1958,7 @@ export class TaikoRenderer implements FrameRenderer {
   }
 
   private drawFlyingNotes(ctx: Ctx2D, t: number): void {
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     const [nw, nh] = L.noteSize;
     const [x0, y0] = L.flyingStart;
     const [x1, y1] = L.flyingEnd;
@@ -1912,7 +1988,7 @@ export class TaikoRenderer implements FrameRenderer {
 
   /** In-game song title (no subtitle), right-aligned and vertically centred at layout.title. */
   private drawTitle(ctx: Ctx2D, t: number): void {
-    const L = this.skin.manifest.layout;
+    const L = this.L;
     // Dan: the panel shows the song being played.
     // Dan: the song being played (hidden songs only once their title has been revealed on the curtain).
     const text = this.dan ? this.dan.titleAt(t) : this.opts.title;
@@ -1962,4 +2038,62 @@ function countBefore(times: number[], t: number): number {
     else hi = mid;
   }
   return lo;
+}
+
+/**
+ * Two-player geometry: the 2P lane sits `dy` below the 1P lane (OpenTaiko
+ * Game_Lane_Y 288/552 at 1080p), and items above the 1P lane (gauge, soul,
+ * character, combo balloon) are mirrored about `mirror` so they hang under the
+ * 2P lane: y -> mirror - y.
+ */
+export function duetGeometry(skin: LoadedSkin, height: number): { dy: number; mirror: number; bandBottom: number } {
+  const L = skin.manifest.layout;
+  const dy = L.lane2Dy ?? Math.round((264 * height) / 1080);
+  // The lane band includes the SE text bar under the notes.
+  const bandBottom = Math.max(
+    L.lane[1] + (skin.images.laneBackground?.height ?? L.noteSize[1]),
+    L.scrollField[1] + L.seNotesOffset[1] + L.seNoteSize[1],
+  );
+  return { dy, mirror: L.lane[1] + bandBottom + dy, bandBottom };
+}
+
+/** 1P layout moved for 2P: lane-area items one lane down; points above the lane mirrored. */
+export function layoutFor2P(L: SkinLayout, dy: number, mirror: number): SkinLayout {
+  const o: SkinLayout = { ...L }; // fields are replaced, never mutated
+  const down = (k: keyof SkinLayout) => {
+    const v = o[k] as unknown as number[] | undefined;
+    if (Array.isArray(v) && v.length >= 2) (o as unknown as Record<string, number[]>)[k] = [v[0], v[1] + dy, ...v.slice(2)];
+  };
+  for (const k of [
+    'scrollField', 'lane', 'laneSub', 'judge', 'taikoBackground', 'taikoFrame', 'taiko', 'combo', 'comboEx', 'comboEx4',
+    'comboText', 'courseSymbol', 'score', 'flyingStart', 'hitExplosion', 'gogoFire', 'balloon', 'balloonFrame',
+    'balloonNumber', 'rollFrame', 'rollNumber', 'nameplate', 'scoreAdd',
+  ] as (keyof SkinLayout)[])
+    down(k);
+  o.gogoSplash = { ...o.gogoSplash, y: o.gogoSplash.y.map((y) => y + dy) };
+  // Notes fly down to the 2P soul.
+  o.flyingEnd = [L.flyingEnd[0], mirror - L.flyingEnd[1]];
+  o.flyingSine = -L.flyingSine;
+  return o;
+}
+
+/**
+ * 1P + 2P on one screen (two courses of the same song): 1P draws the stage,
+ * title and loading screen, 2P's lane, drum, gauge and effects are drawn over
+ * it one lane lower.
+ */
+export class DuetRenderer implements FrameRenderer {
+  readonly width: number;
+  readonly height: number;
+  private readonly p1: TaikoRenderer;
+  constructor(skin: LoadedSkin, play1: Playthrough, play2: Playthrough, opts: RenderOptions, opts2: Partial<RenderOptions> = {}) {
+    this.p1 = new TaikoRenderer(skin, play1, { ...opts, duet: true, player: 0 });
+    const p2 = new TaikoRenderer(skin, play2, { ...opts, ...opts2, duet: true, player: 1, intro: undefined });
+    this.p1.setPartner(p2);
+    this.width = this.p1.width;
+    this.height = this.p1.height;
+  }
+  render(ctx: Ctx2D, songTimeMs: number): void {
+    this.p1.render(ctx, songTimeMs);
+  }
 }

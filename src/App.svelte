@@ -7,8 +7,8 @@
   import type { Branch, DanExam, DanInfo, ParsedTja } from './lib/tja/types';
   import { buildDanCourse, type DanBuildExam } from './lib/tja/danBuilder';
   import { DAN_RANKS, EXAM_NAMES, danPlateStyle } from './lib/render/dan';
-  import { simulate } from './lib/sim/autoplay';
-  import { TaikoRenderer } from './lib/render/renderer';
+  import { simulate, type Playthrough } from './lib/sim/autoplay';
+  import { DuetRenderer, TaikoRenderer, type FrameRenderer, type RenderOptions } from './lib/render/renderer';
   import { folderResolver, loadSkin, missingImages, zipResolver } from './lib/skin/loader';
   import type { LoadedSkin } from './lib/skin/types';
   import { loadBuiltinSkin } from './lib/skin/builtin';
@@ -50,6 +50,9 @@
 
   let courseIndex = $state(0);
   let branch = $state<Branch>('master');
+  /** 2P course (-1 = single player). Two courses play side by side as 1P / 2P. */
+  let courseIndex2 = $state(-1);
+  let branch2 = $state<Branch>('master');
 
   // ---------------------------------------------------------------- options
   let fps = $state<FrameRate>(60);
@@ -303,6 +306,13 @@
   const course = $derived(
     mode === 'dan' ? builderCourse : parsed && courseSrc ? buildCourse(parsed.meta, courseSrc, branch) : null,
   );
+  const courseSrc2 = $derived(
+    mode === 'song' && courseIndex2 >= 0 && parsed && courseIndex2 < parsed.courses.length ? parsed.courses[courseIndex2] : null,
+  );
+  // Dan courses are single-player only.
+  const course2 = $derived(
+    courseSrc2 && parsed && !course?.dan ? buildCourse(parsed.meta, courseSrc2, branch2) : null,
+  );
   // Dan-i dojo: all songs' audio laid out on one timeline.
   // Dan: the songs' audio is joined only when mixing ("오디오 합성" / export);
   // here we only need which files are missing and where the audio ends.
@@ -330,16 +340,32 @@
       : singleMusic;
   const songEndMs = $derived(course?.dan ? (danMusic?.endMs ?? null) : singleMusic ? singleMusic.duration * 1000 : null);
   const play = $derived(course ? simulate(course, { rollSpeed }) : null);
+  const play2 = $derived(course2 && play ? simulate(course2, { rollSpeed }) : null);
+  /** The timeline covers both players' charts. */
+  const timelinePlay = $derived(
+    play && play2
+      ? {
+          ...play,
+          course: play.course.bars[0] && (!play2.course.bars[0] || play.course.bars[0].time <= play2.course.bars[0].time) ? play.course : play2.course,
+          firstTime: Math.min(play.firstTime, play2.firstTime),
+          lastTime: Math.max(play.lastTime, play2.lastTime),
+        }
+      : play,
+  );
   const timeline = $derived(
-    play
-      ? computeTimeline(play, songEndMs, {
+    play && timelinePlay
+      ? computeTimeline(timelinePlay, songEndMs, {
           preRollMs: preRollSec * 1000,
           tailMs: 3000,
           endMode,
           // Dan loading screens run 3.75s before the game (Nijiiro arcade).
           introMs: showIntro ? (course?.dan ? 3750 : Math.max(0.5, introSec) * 1000) : 0,
           // Let the result animation play out and stay on screen.
-          minEndMs: endResult === 'none' ? undefined : endAnimationTime(play, songEndMs) + endHoldSec * 1000,
+          minEndMs:
+            endResult === 'none'
+              ? undefined
+              : Math.max(endAnimationTime(play, songEndMs), play2 ? endAnimationTime(play2, songEndMs) : -Infinity) +
+                endHoldSec * 1000,
         })
       : { leadInMs: 0, durationMs: 1000 },
   );
@@ -375,13 +401,16 @@
     title: titleOverride || parsed?.meta.title || '',
     subtitle: subtitleOverride || parsed?.meta.subtitle || '',
   });
-  const renderer = $derived(skin && play && parsed ? new TaikoRenderer(skin, play, renderOpts) : null);
+  const makeRenderer = (s: LoadedSkin, p: Playthrough, o: RenderOptions): FrameRenderer =>
+    play2 ? new DuetRenderer(s, p, play2, o) : new TaikoRenderer(s, p, o);
+  const renderer = $derived(skin && play && parsed ? makeRenderer(skin, play, renderOpts) : null);
 
-  // Pick Oni by default when a new file is loaded.
+  // Pick Oni by default when a new file is loaded (single player).
   $effect(() => {
     if (!parsed) return;
     const oni = parsed.courses.findIndex((c) => c.course === 'Oni' && !c.label.includes('P2'));
     courseIndex = oni >= 0 ? oni : 0;
+    courseIndex2 = -1;
   });
 
   // ---------------------------------------------------------------- soundtrack
@@ -403,6 +432,7 @@
   const mixKey = $derived(
     JSON.stringify([
       idOf(play),
+      idOf(play2),
       idOf(skin),
       idOf(course?.dan ? audioBank : singleMusic),
       timeline.leadInMs,
@@ -438,6 +468,7 @@
         endResult,
         songEndMs,
         danHitVolumes: danHitVolumes(),
+        play2: play2 ?? undefined,
       });
       if (version === mixVersion) {
         soundtrack = buf;
@@ -657,9 +688,10 @@
         endResult,
         songEndMs,
         danHitVolumes: danHitVolumes(),
+        play2: play2 ?? undefined,
       });
       if (abort.signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
-      const r = new TaikoRenderer(skin, play, renderOpts);
+      const r = makeRenderer(skin, play, renderOpts);
       exportStatus = '렌더링 / 인코딩 중…';
       const result = await exportVideo(r, {
         fps,
@@ -696,7 +728,7 @@
 
   const stats = $derived(
     play
-      ? `노트 ${play.totalNotes}개 · 최대 콤보 ${play.maxCombo} · 길이 ${(timeline.durationMs / 1000).toFixed(1)}초`
+      ? `노트 ${play.totalNotes}개 · 최대 콤보 ${play.maxCombo}${play2 ? ` · 2P 노트 ${play2.totalNotes}개` : ''} · 길이 ${(timeline.durationMs / 1000).toFixed(1)}초`
       : '',
   );
   const waveHint = $derived(
@@ -948,6 +980,27 @@
                 <option value="master">달인 (Master)</option>
               </select>
             </label>
+          {/if}
+          {#if !course?.dan}
+            <label>
+              2P 난이도
+              <select bind:value={courseIndex2}>
+                <option value={-1}>없음 (1P만)</option>
+                {#each parsed.courses as c, i (i)}
+                  {#if c.course !== 'Dan'}<option value={i}>{c.label} ★{c.level}</option>{/if}
+                {/each}
+              </select>
+            </label>
+            {#if courseSrc2?.hasBranches}
+              <label>
+                2P 분기
+                <select bind:value={branch2}>
+                  <option value="normal">보통 (Normal)</option>
+                  <option value="expert">현인 (Expert)</option>
+                  <option value="master">달인 (Master)</option>
+                </select>
+              </label>
+            {/if}
           {/if}
           <label>제목 <input type="text" placeholder={parsed.meta.title} bind:value={titleOverride} /></label>
           <label>부제 <input type="text" placeholder={parsed.meta.subtitle} bind:value={subtitleOverride} /></label>

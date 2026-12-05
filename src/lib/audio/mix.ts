@@ -15,6 +15,8 @@ export interface MixOptions {
   endResult?: EndResult;
   /** End of the song (audio) in song time; the result animation starts then. */
   songEndMs?: number | null;
+  /** Two players: 2P's playthrough, whose drum sounds are mixed in too. */
+  play2?: Playthrough;
   /** Dan-i dojo: per-song hit-sound volume multipliers (by song index). */
   danHitVolumes?: number[];
 }
@@ -168,34 +170,38 @@ export async function mixSoundtrack(
     const FADE = Math.max(1, Math.round(sr * 0.004));
     const dan = play.dan;
     const songGain = (t: number) => (dan && opts.danHitVolumes ? (opts.danHitVolumes[danSongAt(dan, t)] ?? 1) : 1);
-    const hits = [...play.hits].sort((x, y) => x.time - y.time);
-    // Start sample of the next hit of the same colour (where this one is cut).
-    const nextStart = new Array<number>(hits.length).fill(Infinity);
-    const seen: Record<'don' | 'ka', number> = { don: Infinity, ka: Infinity };
-    const startOf = (h: (typeof hits)[number]) => Math.round(((h.time + opts.leadInMs) / 1000) * sr);
-    for (let i = hits.length - 1; i >= 0; i--) {
-      nextStart[i] = seen[hits[i].color];
-      seen[hits[i].color] = startOf(hits[i]);
-    }
-    hits.forEach((h, i) => {
-      const buf = h.color === 'don' ? don : ka;
-      if (!buf) return;
-      const at = startOf(h);
-      if (at < 0 || at >= length) return;
-      const g = norm[h.color] * songGain(h.time);
-      if (g <= 0) return;
-      const cut = nextStart[i];
-      const end = Math.min(at + buf.length, cut, length);
-      const fadeFrom = cut < at + buf.length ? Math.max(at, cut - FADE) : Infinity;
-      for (let ch = 0; ch < 2; ch++) {
-        const src = buf.getChannelData(Math.min(ch, buf.numberOfChannels - 1));
-        const dst = out[ch];
-        for (let t = at; t < end; t++) {
-          const f = t < fadeFrom ? 1 : (cut - t) / FADE;
-          dst[t] += src[t - at] * g * f;
-        }
+    // Each player has its own drum: 2P's hits only cut 2P's previous sound.
+    for (const pl of opts.play2 ? [play, opts.play2] : [play]) {
+      const gainOf = pl === play ? songGain : () => 1;
+      const hits = [...pl.hits].sort((x, y) => x.time - y.time);
+      // Start sample of the next hit of the same colour (where this one is cut).
+      const nextStart = new Array<number>(hits.length).fill(Infinity);
+      const seen: Record<'don' | 'ka', number> = { don: Infinity, ka: Infinity };
+      const startOf = (h: (typeof hits)[number]) => Math.round(((h.time + opts.leadInMs) / 1000) * sr);
+      for (let i = hits.length - 1; i >= 0; i--) {
+        nextStart[i] = seen[hits[i].color];
+        seen[hits[i].color] = startOf(hits[i]);
       }
-    });
+      hits.forEach((h, i) => {
+        const buf = h.color === 'don' ? don : ka;
+        if (!buf) return;
+        const at = startOf(h);
+        if (at < 0 || at >= length) return;
+        const g = norm[h.color] * gainOf(h.time);
+        if (g <= 0) return;
+        const cut = nextStart[i];
+        const end = Math.min(at + buf.length, cut, length);
+        const fadeFrom = cut < at + buf.length ? Math.max(at, cut - FADE) : Infinity;
+        for (let ch = 0; ch < 2; ch++) {
+          const src = buf.getChannelData(Math.min(ch, buf.numberOfChannels - 1));
+          const dst = out[ch];
+          for (let t = at; t < end; t++) {
+            const f = t < fadeFrom ? 1 : (cut - t) / FADE;
+            dst[t] += src[t - at] * g * f;
+          }
+        }
+      });
+    }
     const src = ctx.createBufferSource();
     src.buffer = track;
     src.connect(hitGain);

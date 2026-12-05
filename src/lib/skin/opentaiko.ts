@@ -471,6 +471,9 @@ export function applyOpenTaikoIni(
     const cur = l[field] as number[];
     if (v.length >= cur.length) set(field, v.slice(0, cur.length));
   }
+  // 2P lane position (second value of Game_Lane_Y).
+  const laneY = nums(game.Game_Lane_Y);
+  if (laneY.length >= 2 && laneY[1] > laneY[0]) l.lane2Dy = laneY[1] - laneY[0];
   const pad = nums(game.Game_Score_Padding)[0];
   if (pad !== undefined) l.scorePadding = pad;
   // OpenTaiko font sizes are in points.

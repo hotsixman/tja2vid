@@ -149,6 +149,8 @@ export interface SkinLayout {
   seNotesOffset: XY;
   seNoteSize: XY;
   lane: XY;
+  /** 2P lane offset below the 1P lane (OpenTaiko Game_Lane_Y second value − first); default 264px at 1080p. */
+  lane2Dy?: number;
   laneSub: XY;
   judge: XY;
   judgeMove: XY;
