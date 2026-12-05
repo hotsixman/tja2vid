@@ -431,11 +431,11 @@ function laneSub(): OffscreenCanvas {
   return c;
 }
 
-function taikoBackground(): OffscreenCanvas {
+function taikoBackground(p2 = false): OffscreenCanvas {
   const [c, ctx] = canvas(520, 260);
   const g = ctx.createLinearGradient(0, 0, 520, 260);
-  g.addColorStop(0, '#ff5f6d');
-  g.addColorStop(1, '#c2185b');
+  g.addColorStop(0, p2 ? '#4fc3ff' : '#ff5f6d');
+  g.addColorStop(1, p2 ? '#1565c0' : '#c2185b');
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, 520, 260);
   // diagonal stripes
@@ -534,7 +534,7 @@ function courseBadge(label: string, color: string): OffscreenCanvas {
   return c;
 }
 
-function gaugeImage(kind: 'base' | 'fill' | 'clear'): OffscreenCanvas {
+function gaugeImage(kind: 'base' | 'fill' | 'clear', p2 = false): OffscreenCanvas {
   const [c, ctx] = canvas(1040, 110);
   const cells = 50;
   const cw = 1040 / cells;
@@ -544,7 +544,8 @@ function gaugeImage(kind: 'base' | 'fill' | 'clear'): OffscreenCanvas {
   for (let i = 0; i < cells; i++) {
     let col: string;
     if (kind === 'base') col = i >= 40 ? '#3d2a1a' : '#2c1a2e';
-    else if (kind === 'fill') col = `hsl(${350 + (i / 40) * 30}, 90%, ${52 + (i / 40) * 8}%)`;
+    else if (kind === 'fill')
+      col = p2 ? `hsl(${215 - (i / 40) * 25}, 90%, ${50 + (i / 40) * 8}%)` : `hsl(${350 + (i / 40) * 30}, 90%, ${52 + (i / 40) * 8}%)`;
     else col = `hsl(${42 + (i / 50) * 10}, 100%, ${58 + ((i % 2) * 4)}%)`;
     ctx.fillStyle = col;
     ctx.fillRect(i * cw, 0, cw, 60);
@@ -2172,6 +2173,8 @@ export function loadBuiltinSkin(): Promise<LoadedSkin> {
       laneBlue: laneFlash('rgba(53,195,255,0.55)'),
       laneYellow: laneFlash('rgba(255,200,61,0.55)'),
       taikoBackground: taikoBackground(),
+      taikoBackground2P: taikoBackground(true),
+      gaugeFill2P: gaugeImage('fill', true),
       taikoFrame: taikoFrame(),
       taikoBase: drumBase(),
       taikoDon: drumHit('don'),

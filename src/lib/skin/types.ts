@@ -112,11 +112,23 @@ export const IMAGE_KEYS = [
   'taikoDanBackground',
   'danPlates',
   'loadingBackgroundDan',
+  // 2P recolours (two-player screen); 1P images are used when missing.
+  'taikoBackground2P',
+  'gaugeBase2P',
+  'gaugeFill2P',
+  'comboBalloon2P',
+  'scoreAdd2P',
 ] as const;
 
 /** Images only used by dan-i dojo courses (not reported as missing). */
 export const DAN_IMAGE_KEYS: readonly ImageKey[] = IMAGE_KEYS.filter(
-  (k) => k.startsWith('dan') || k.startsWith('gaugeDan') || k === 'taikoDanBackground' || k === 'loadingBackgroundDan' || k === 'genreDanSongs',
+  (k) =>
+    k.startsWith('dan') ||
+    k.startsWith('gaugeDan') ||
+    k === 'taikoDanBackground' ||
+    k === 'loadingBackgroundDan' ||
+    k === 'genreDanSongs' ||
+    k.endsWith('2P'),
 );
 export type ImageKey = (typeof IMAGE_KEYS)[number];
 

@@ -198,7 +198,7 @@ export class TaikoRenderer implements FrameRenderer {
   /** Layout for this player (2P: lane-area items moved one lane down). */
   private readonly L: SkinLayout;
   /** 2P: lane offset from 1P, and the mirror line for items drawn above the 1P lane. */
-  private readonly p2: { dy: number; mirror: number } | null = null;
+  private readonly p2: { dy: number; mirror: number; bandBottom: number } | null = null;
   /** 1P of a two-player screen: the 2P renderer drawn over the play screen. */
   private partner: TaikoRenderer | null = null;
 
@@ -212,7 +212,20 @@ export class TaikoRenderer implements FrameRenderer {
     if (opts.duet && opts.player === 1) {
       const g = duetGeometry(skin, this.height);
       this.p2 = g;
-      this.L = layoutFor2P(base, g.dy, g.mirror);
+      const L2 = layoutFor2P(base, g.dy, g.mirror);
+      // The 2P drum panel is upside down (Nijiiro): nameplate on top, score at
+      // the bottom. Items above the 1P lane (score popups) go under the 2P lane.
+      const band = base.lane[1] + g.bandBottom + 2 * g.dy; // 2P lane band top + bottom
+      const dh = base.scoreSize[1];
+      const flipBottom = (y: number) => (y < base.lane[1] ? g.mirror - y + dh : band - (y + g.dy) + dh);
+      L2.score = [base.score[0], flipBottom(base.score[1])];
+      L2.scoreAdd = [base.scoreAdd[0], flipBottom(base.scoreAdd[1])];
+      const np = skin.images.nameplate;
+      if (np && base.nameplate[1] < g.bandBottom) {
+        const h = (np.height / 12) * base.nameplateScale;
+        L2.nameplate = [base.nameplate[0], band - (base.nameplate[1] + g.dy) - h];
+      }
+      this.L = L2;
     } else this.L = base;
     this.seLabels = computeSeLabels(play.course.notes);
     this.donHits = play.hits.filter((h) => h.color === 'don');
@@ -251,12 +264,33 @@ export class TaikoRenderer implements FrameRenderer {
 
   // ---------------------------------------------------------------- helpers
 
+  /**
+   * 2P: moves a group drawn at 1P coordinates (top edge y, height h) so it
+   * hangs under the 2P lane, upright. Returns true when ctx must be restored.
+   */
+  private mirrorGroup(ctx: Ctx2D, y: number, h: number): boolean {
+    if (!this.p2) return false;
+    ctx.save();
+    ctx.translate(0, this.p2.mirror - y - h - y);
+    return true;
+  }
+
+  /** 2P: top edge of an item of height h (2P coordinates) flipped within the 2P lane band. */
+  private panelFlip(y: number, h: number): number {
+    if (!this.p2) return y;
+    return this.skin.manifest.layout.lane[1] + this.p2.bandBottom + 2 * this.p2.dy - y - h;
+  }
+
   /** 2P: top edge of an item of height h that sits above the 1P lane, mirrored below the 2P lane (upright). */
   private my(y: number, h: number): number {
     return this.p2 ? this.p2.mirror - y - h : y;
   }
 
   private img(key: ImageKey): ImageSource | undefined {
+    if (this.p2) {
+      const alt = P2_IMAGE[key];
+      if (alt && this.skin.images[alt]) return this.skin.images[alt];
+    }
     return this.skin.images[key];
   }
 
@@ -477,7 +511,8 @@ export class TaikoRenderer implements FrameRenderer {
       ctx.globalAlpha = base * Math.max(0, alpha);
       const w = im.width * scale;
       const hh = h * scale;
-      const cy = this.p2 ? this.p2.mirror - L.scoreRank[1] : L.scoreRank[1];
+      const y0 = this.skin.manifest.layout.scoreRank[1];
+      const cy = !this.p2 ? y0 : y0 < this.skin.manifest.layout.lane[1] ? this.p2.mirror - y0 : this.panelFlip(y0 + this.p2.dy, 0);
       ctx.drawImage(im, 0, h * i, im.width, h, L.scoreRank[0] - w / 2, cy + dy - hh / 2, w, hh);
     });
     ctx.globalAlpha = base;
@@ -1605,7 +1640,11 @@ export class TaikoRenderer implements FrameRenderer {
 
     // Course symbol.
     const ck = COURSE_KEY[this.play.course.course];
-    if (ck) this.draw(ctx, ck, L.courseSymbol[0], L.courseSymbol[1]);
+    if (ck) {
+      const im = this.img(ck);
+      // 2P: the upside-down panel puts it at the mirrored height.
+      if (im) ctx.drawImage(im, L.courseSymbol[0], this.p2 ? this.panelFlip(L.courseSymbol[1], im.height) : L.courseSymbol[1]);
+    }
 
     // Score: right-aligned over 7 slots, bottom anchored, with a bounce on every gain.
     const score = stepAt(this.play.score, t);
@@ -1890,11 +1929,14 @@ export class TaikoRenderer implements FrameRenderer {
         const stage = Math.min(5, Math.floor(progress * 6));
         const bk = `balloonBreaking${stage}` as ImageKey;
         const shake = Math.floor(t / 30) % 2 ? 3 : 0;
+        const bf = this.img('balloon');
+        const restore = this.p2 ? this.mirrorGroup(ctx, L.balloonFrame[1], bf?.height ?? 0) : false;
         this.draw(ctx, bk, L.balloon[0] + shake, L.balloon[1]);
         this.draw(ctx, 'balloon', L.balloonFrame[0], L.balloonFrame[1]);
         const bs = L.balloonNumberScale;
         const bi = L.balloonDigitInterval || L.balloonNumberInterval[0];
         this.drawDigits(ctx, 'rollNumber', remaining, this.counterCenter(L.balloonNumber[0], bs, bi), L.balloonNumber[1], bi, bs, bs);
+        if (restore) ctx.restore();
         continue;
       }
 
@@ -1905,6 +1947,7 @@ export class TaikoRenderer implements FrameRenderer {
       const elapsed = t - first;
       const fade = t > lastHit + ROLL_LINGER_MS - 200 ? (lastHit + ROLL_LINGER_MS - t) / 200 : 1;
       ctx.globalAlpha = Math.max(0, fade);
+      const restore = this.p2 ? this.mirrorGroup(ctx, L.rollFrame[1], im?.height ?? 0) : false;
       let fw = 501;
       if (im) {
         fw = im.width / L.rollFrameFrames;
@@ -1917,6 +1960,7 @@ export class TaikoRenderer implements FrameRenderer {
         const rs = L.rollNumberScale;
         this.drawDigits(ctx, 'rollNumber', hitsSoFar, this.counterCenter(L.rollNumber[0], rs), L.rollNumber[1], L.balloonNumberInterval[0], rs * pop, rs);
       }
+      if (restore) ctx.restore();
       ctx.globalAlpha = 1;
     }
   }
@@ -2046,6 +2090,15 @@ function countBefore(times: number[], t: number): number {
  * character, combo balloon) are mirrored about `mirror` so they hang under the
  * 2P lane: y -> mirror - y.
  */
+/** 2P recolours used by the 2P renderer when the skin has them. */
+const P2_IMAGE: Partial<Record<ImageKey, ImageKey>> = {
+  taikoBackground: 'taikoBackground2P',
+  gaugeBase: 'gaugeBase2P',
+  gaugeFill: 'gaugeFill2P',
+  comboBalloon: 'comboBalloon2P',
+  scoreAdd: 'scoreAdd2P',
+};
+
 export function duetGeometry(skin: LoadedSkin, height: number): { dy: number; mirror: number; bandBottom: number } {
   const L = skin.manifest.layout;
   const dy = L.lane2Dy ?? Math.round((264 * height) / 1080);
@@ -2066,8 +2119,7 @@ export function layoutFor2P(L: SkinLayout, dy: number, mirror: number): SkinLayo
   };
   for (const k of [
     'scrollField', 'lane', 'laneSub', 'judge', 'taikoBackground', 'taikoFrame', 'taiko', 'combo', 'comboEx', 'comboEx4',
-    'comboText', 'courseSymbol', 'score', 'flyingStart', 'hitExplosion', 'gogoFire', 'balloon', 'balloonFrame',
-    'balloonNumber', 'rollFrame', 'rollNumber', 'nameplate', 'scoreAdd',
+    'comboText', 'courseSymbol', 'flyingStart', 'hitExplosion', 'gogoFire', 'nameplate',
   ] as (keyof SkinLayout)[])
     down(k);
   o.gogoSplash = { ...o.gogoSplash, y: o.gogoSplash.y.map((y) => y + dy) };
